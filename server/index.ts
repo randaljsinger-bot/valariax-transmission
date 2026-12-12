@@ -673,7 +673,7 @@ app.post(
             "Content-Type": contentType,
             Accept: "application/json",
           },
-          body: audioBuffer,
+          body: new Uint8Array(audioBuffer),
         }
       );
 
