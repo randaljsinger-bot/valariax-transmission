@@ -8,7 +8,7 @@
     "dev:client": "cd client && vite --host",
     "dev": "concurrently -k \"npm run dev:server\" \"npm run dev:client\"",
     "build": "npx tsc --project tsconfig.json",
-"start": "node serverjs/index.js"
+"start": "node dist/server/index.js"
   },
   "dependencies": {
     "@hookform/resolvers": "^3.10.0",
