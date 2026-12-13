@@ -62,6 +62,17 @@ async function incrementUsage(
   );
 }
 
+// ---------- Liberation video session allowance ----------
+// A reserved session counts once when the frontend requests it.
+// This is quota accounting, not D-ID session termination or subscriber authentication.
+const LIBERATION_VIDEO_MONTHLY_SESSIONS = 6;
+const LIBERATION_VIDEO_SESSION_SECONDS = 300;
+
+function videoUserId(req: express.Request): string {
+  const raw = req.headers["x-user-id"];
+  return (typeof raw === "string" ? raw : "").trim().toLowerCase().slice(0, 200);
+}
+
 // ~30s limiter (approx 75 words at 150 wpm)
 function limitToThirtySeconds(text: string) {
   const burstSeconds = Number(process.env.VOICE_TRANSMISSION_BURST_SECONDS || 30);
@@ -130,6 +141,57 @@ const upload = multer({
 });
 
 const server = createServer(app);
+
+// ---------- Liberation live-video quota ----------
+// IMPORTANT: x-user-id is currently client-supplied, not verified subscriber identity.
+// Do not consider this fraud-proof until server-side subscription auth is integrated.
+app.get("/liberation/video/usage", async (req, res) => {
+  const userId = videoUserId(req);
+  if (!userId) return res.status(401).json({ error: "missing-user-id" });
+  try {
+    const period = currentPeriod();
+    const usage = await getUsage(userId, "liberation-video", period);
+    const used = Math.min(Number(usage.bursts_used), LIBERATION_VIDEO_MONTHLY_SESSIONS);
+    return res.json({ period, used, remaining: Math.max(0, LIBERATION_VIDEO_MONTHLY_SESSIONS - used),
+      monthlyLimit: LIBERATION_VIDEO_MONTHLY_SESSIONS,
+      sessionSeconds: LIBERATION_VIDEO_SESSION_SECONDS });
+  } catch (error) {
+    console.error("video usage error:", error);
+    return res.status(503).json({ error: "video-usage-unavailable" });
+  }
+});
+
+// Atomically reserve one session. Frontend must call this BEFORE opening D-ID.
+// The database's unique key (user_id, period, mode) prevents double-spend races.
+app.post("/liberation/video/start", async (req, res) => {
+  const userId = videoUserId(req);
+  if (!userId) return res.status(401).json({ error: "missing-user-id" });
+  try {
+    const period = currentPeriod();
+    const result = await pool.query(
+      `INSERT INTO voice_usage (user_id, period, mode, bursts_used, seconds_used)
+       VALUES ($1, $2, 'liberation-video', 1, $3)
+       ON CONFLICT (user_id, period, mode)
+       DO UPDATE SET bursts_used = voice_usage.bursts_used + 1,
+                     seconds_used = voice_usage.seconds_used + EXCLUDED.seconds_used
+       WHERE voice_usage.bursts_used < $4
+       RETURNING bursts_used`,
+      [userId, period, LIBERATION_VIDEO_SESSION_SECONDS, LIBERATION_VIDEO_MONTHLY_SESSIONS]
+    );
+    if (!result.rows.length) {
+      return res.status(429).json({ error: "monthly-video-limit-reached", period,
+        monthlyLimit: LIBERATION_VIDEO_MONTHLY_SESSIONS, remaining: 0 });
+    }
+    const used = Number(result.rows[0].bursts_used);
+    return res.json({ allowed: true, period, used,
+      remaining: LIBERATION_VIDEO_MONTHLY_SESSIONS - used,
+      monthlyLimit: LIBERATION_VIDEO_MONTHLY_SESSIONS,
+      sessionSeconds: LIBERATION_VIDEO_SESSION_SECONDS });
+  } catch (error) {
+    console.error("video start error:", error);
+    return res.status(503).json({ error: "video-session-unavailable" });
+  }
+});
 
 // ---------- Basic endpoints ----------
 app.get("/", (_req, res) => {
