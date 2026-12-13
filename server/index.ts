@@ -1,4 +1,69 @@
+
+
+55 ValariaX_Liberation_Squarespace_6_Sessions.txt
+Document
+is this it?
+YES! That's the correct GitHub backend code! 👍
+
+I checked it. It contains all 857 lines of server/index.ts, including the existing six-session video limits.
+
+The filename says “Squarespace,” but the contents are definitely your Render backend code.
+
+Next step: Keep that file saved as your backup. I'll use it to prepare the updated 30-minute monthly video system without changing your chat or voice features.
+
+ok
+
+Worked for 40s
+I've confirmed your backup contains the correct GitHub backend code. We can work from that without touching the live site yet.
+
+I'll prepare two complete replacement files: one for GitHub and one for Squarespace. The new system will track 30 monthly video minutes, stop the countdown when a session ends, and show the remaining balance.
+
+We'll keep the existing files backed up and test the changes before considering the job finished.
+
+Both updated files are ready.
+
+I've preserved your existing chat and voice code and checked the Squarespace JavaScript syntax.
+
+1. GitHub — 30-minute backend code⁠
+
+2. Squarespace — countdown code⁠
+
+Next step: Open the GitHub backend file above in Notepad.
+
+Don't paste anything into GitHub yet. Tell me when it's open.
+
+One important note: we'll still need live testing for accurate time tracking, including disconnects. The browser-based user ID also isn't a secure subscriber identity, so we shouldn't advertise the allowance as tamper-proof.
+
+
+ValariaX_GitHub_30_Minute_Backend.txt
+Document
+
+ValariaX_Squarespace_30_Minute_Countdown.txt
+Document
+ok
+Perfect! 👍
+
+Next step — GitHub:
+
+Go back to the GitHub server/index.ts editor.
+
+Click inside the code.
+
+Press Ctrl + A to select everything.
+
+Press Ctrl + V to paste the new 30-minute backend code you copied from Notepad.
+
+Don't commit the changes yet.
+
+Tell me when you've pasted the new code.
+
+Your file storage is full. New files won't be saved to Space, but you can still use them in this chat. To store new files for later, free up space or upgrade your storage.
+
+
+
+
 import express from "express";
+import crypto from "node:crypto";
 import cors from "cors";
 import { createServer } from "http";
 import { WebSocketServer } from "ws";
@@ -62,16 +127,25 @@ async function incrementUsage(
   );
 }
 
-// ---------- Liberation video session allowance ----------
-// A reserved session counts once when the frontend requests it.
-// This is quota accounting, not D-ID session termination or subscriber authentication.
-const LIBERATION_VIDEO_MONTHLY_SESSIONS = 6;
-const LIBERATION_VIDEO_SESSION_SECONDS = 300;
-
+// ---------- Liberation video minutes allowance ----------
+// 30 minutes per UTC calendar month, metered by server timestamps.
+const LIBERATION_VIDEO_MONTHLY_SECONDS = 1800;
 function videoUserId(req: express.Request): string {
   const raw = req.headers["x-user-id"];
   return (typeof raw === "string" ? raw : "").trim().toLowerCase().slice(0, 200);
 }
+async function ensureVideoSessionsTable() {
+  await pool.query(`CREATE TABLE IF NOT EXISTS liberation_video_sessions (
+    session_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    period TEXT NOT NULL,
+    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    ended_at TIMESTAMPTZ
+  )`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS liberation_video_sessions_user_period
+    ON liberation_video_sessions(user_id, period)`);
+}
+ensureVideoSessionsTable().catch(console.error);
 
 // ~30s limiter (approx 75 words at 150 wpm)
 function limitToThirtySeconds(text: string) {
@@ -142,55 +216,87 @@ const upload = multer({
 
 const server = createServer(app);
 
-// ---------- Liberation live-video quota ----------
-// IMPORTANT: x-user-id is currently client-supplied, not verified subscriber identity.
-// Do not consider this fraud-proof until server-side subscription auth is integrated.
+// ---------- Liberation live-video minutes quota ----------
+// NOTE: x-user-id is a browser-generated ID, not authenticated membership.
+// The frontend can only close its D-ID iframe; this backend cannot terminate
+// D-ID sessions independently. Browser closure/network failure may leave an
+// active session metering until its remaining allowance is exhausted.
+async function videoUsage(client: pg.PoolClient, userId: string, period: string) {
+  const result = await client.query(`
+    SELECT COALESCE(SUM(EXTRACT(EPOCH FROM (
+      LEAST(COALESCE(ended_at, NOW()),
+        date_trunc('month', started_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' + interval '1 month')
+      - started_at))), 0) AS seconds
+    FROM liberation_video_sessions WHERE user_id=$1 AND period=$2`, [userId, period]);
+  const usedSeconds = Math.min(LIBERATION_VIDEO_MONTHLY_SECONDS,
+    Math.max(0, Math.ceil(Number(result.rows[0].seconds))));
+  return { period, usedSeconds,
+    remainingSeconds: Math.max(0, LIBERATION_VIDEO_MONTHLY_SECONDS - usedSeconds),
+    monthlyLimitSeconds: LIBERATION_VIDEO_MONTHLY_SECONDS };
+}
+
 app.get("/liberation/video/usage", async (req, res) => {
   const userId = videoUserId(req);
   if (!userId) return res.status(401).json({ error: "missing-user-id" });
+  const client = await pool.connect().catch(() => null);
+  if (!client) return res.status(503).json({ error: "video-usage-unavailable" });
   try {
     const period = currentPeriod();
-    const usage = await getUsage(userId, "liberation-video", period);
-    const used = Math.min(Number(usage.bursts_used), LIBERATION_VIDEO_MONTHLY_SESSIONS);
-    return res.json({ period, used, remaining: Math.max(0, LIBERATION_VIDEO_MONTHLY_SESSIONS - used),
-      monthlyLimit: LIBERATION_VIDEO_MONTHLY_SESSIONS,
-      sessionSeconds: LIBERATION_VIDEO_SESSION_SECONDS });
-  } catch (error) {
-    console.error("video usage error:", error);
+    return res.json(await videoUsage(client, userId, period));
+  } catch (e) {
+    console.error("video usage error", e);
     return res.status(503).json({ error: "video-usage-unavailable" });
-  }
+  } finally { client.release(); }
 });
 
-// Atomically reserve one session. Frontend must call this BEFORE opening D-ID.
-// The database's unique key (user_id, period, mode) prevents double-spend races.
 app.post("/liberation/video/start", async (req, res) => {
   const userId = videoUserId(req);
   if (!userId) return res.status(401).json({ error: "missing-user-id" });
+  const client = await pool.connect().catch(() => null);
+  if (!client) return res.status(503).json({ error: "video-unavailable" });
   try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["liberation-video:" + userId]);
     const period = currentPeriod();
-    const result = await pool.query(
-      `INSERT INTO voice_usage (user_id, period, mode, bursts_used, seconds_used)
-       VALUES ($1, $2, 'liberation-video', 1, $3)
-       ON CONFLICT (user_id, period, mode)
-       DO UPDATE SET bursts_used = voice_usage.bursts_used + 1,
-                     seconds_used = voice_usage.seconds_used + EXCLUDED.seconds_used
-       WHERE voice_usage.bursts_used < $4
-       RETURNING bursts_used`,
-      [userId, period, LIBERATION_VIDEO_SESSION_SECONDS, LIBERATION_VIDEO_MONTHLY_SESSIONS]
-    );
-    if (!result.rows.length) {
-      return res.status(429).json({ error: "monthly-video-limit-reached", period,
-        monthlyLimit: LIBERATION_VIDEO_MONTHLY_SESSIONS, remaining: 0 });
+    // Close an orphaned prior session before starting a new one.
+    await client.query(`UPDATE liberation_video_sessions SET ended_at=NOW()
+      WHERE user_id=$1 AND period=$2 AND ended_at IS NULL`, [userId, period]);
+    const usage = await videoUsage(client, userId, period);
+    if (usage.remainingSeconds <= 0) {
+      await client.query("COMMIT");
+      return res.status(429).json({ error: "monthly-video-limit-reached", ...usage });
     }
-    const used = Number(result.rows[0].bursts_used);
-    return res.json({ allowed: true, period, used,
-      remaining: LIBERATION_VIDEO_MONTHLY_SESSIONS - used,
-      monthlyLimit: LIBERATION_VIDEO_MONTHLY_SESSIONS,
-      sessionSeconds: LIBERATION_VIDEO_SESSION_SECONDS });
-  } catch (error) {
-    console.error("video start error:", error);
-    return res.status(503).json({ error: "video-session-unavailable" });
-  }
+    const sessionId = crypto.randomUUID();
+    await client.query(`INSERT INTO liberation_video_sessions(session_id,user_id,period)
+      VALUES($1,$2,$3)`, [sessionId, userId, period]);
+    await client.query("COMMIT");
+    return res.json({ allowed: true, sessionId, ...usage });
+  } catch (e) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("video start error", e);
+    return res.status(503).json({ error: "video-unavailable" });
+  } finally { client.release(); }
+});
+
+app.post("/liberation/video/stop", async (req, res) => {
+  const userId = videoUserId(req);
+  const sessionId = typeof req.body?.sessionId === "string" ? req.body.sessionId : "";
+  if (!userId || !sessionId) return res.status(400).json({ error: "missing-session" });
+  const client = await pool.connect().catch(() => null);
+  if (!client) return res.status(503).json({ error: "video-unavailable" });
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["liberation-video:" + userId]);
+    await client.query(`UPDATE liberation_video_sessions SET ended_at=NOW()
+      WHERE user_id=$1 AND session_id=$2 AND ended_at IS NULL`, [userId, sessionId]);
+    const usage = await videoUsage(client, userId, currentPeriod());
+    await client.query("COMMIT");
+    return res.json(usage);
+  } catch (e) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("video stop error", e);
+    return res.status(503).json({ error: "video-unavailable" });
+  } finally { client.release(); }
 });
 
 // ---------- Basic endpoints ----------
